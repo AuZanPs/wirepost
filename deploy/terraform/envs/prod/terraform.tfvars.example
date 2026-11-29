@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars (git-ignored). Nothing in here is secret.
+
+project_id   = "wirepost-prod-000000"
+region       = "asia-southeast2"
+state_bucket = "YOUR-STATE-BUCKET"
+alert_email  = "oncall@example.com"
+
+# Custom domain in front of the API (optional). Leave null to use the run.app URL.
+# public_url = "https://api.example.com"
+
+# Billing. Keep "none" until both Dodo Payments secret versions exist:
+#   printf '%s' "$DODO_API_KEY" | gcloud secrets versions add wirepost-dodo-api-key --data-file=-
+#   printf '%s' "$DODO_WEBHOOK_SECRET" | gcloud secrets versions add wirepost-dodo-webhook-secret --data-file=-
+billing_provider = "none"
+dodo_environment = "live_mode"
+dodo_products = {
+  starter_monthly = "pdt_REPLACE_ME"
+  starter_yearly  = "pdt_REPLACE_ME"
+  growth_monthly  = "pdt_REPLACE_ME"
+  growth_yearly   = "pdt_REPLACE_ME"
+}
+
+# Rotation: increment and apply. The new value is written to Cloud SQL and
+# Secret Manager in the same apply; restart services to pick it up.
+db_password_version  = 1
+token_secret_version = 1

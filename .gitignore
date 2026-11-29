@@ -1,0 +1,41 @@
+# Dependencies and build output
+node_modules/
+web/dist/*
+!web/dist/.gitkeep
+/bin/
+/dist/
+
+# Go test output
+coverage.out
+coverage.html
+*.coverprofile
+*.test
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+backend.hcl
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# k6 results
+loadtest/results/
+loadtest/*.json.gz
+loadtest/summary*.json
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store

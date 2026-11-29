@@ -1,0 +1,46 @@
+# Local stack: Postgres, the API with the dashboard, a polling worker and a demo receiver.
+# Usage: docker compose up --build, then docker compose run --rm api seed
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wirepost
+      POSTGRES_PASSWORD: wirepost
+      POSTGRES_DB: wirepost
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wirepost"]
+      interval: 2s
+      retries: 20
+
+  migrate:
+    build: .
+    command: ["migrate"]
+    environment: &env
+      DATABASE_URL: postgres://wirepost:wirepost@postgres:5432/wirepost?sslmode=disable
+      WIREPOST_QUEUE: postgres
+      WIREPOST_PUBLIC_URL: http://localhost:8080
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    build: .
+    command: ["serve-api"]
+    environment: *env
+    ports: ["8080:8080"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      <<: *env
+      PORT: "8081"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  echo:
+    build: .
+    command: ["echo"]
+    ports: ["9000:9000"]

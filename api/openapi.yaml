@@ -1,0 +1,839 @@
+openapi: 3.1.0
+info:
+  title: Wirepost API
+  version: 1.0.0
+  summary: Reliable outbound webhooks as a service.
+  description: |
+    Wirepost delivers your product's events to your customers' HTTP endpoints with
+    signing (Standard Webhooks), retries with exponential backoff, replay and a
+    full delivery log.
+
+    ## Authentication
+    Every request needs a bearer token:
+
+    * **Secret keys** (`wp_sk_...`) are scoped to your organization and can call
+      every route except `/v1/portal/*`.
+    * **Portal tokens** (`wp_pt_...`) are short-lived and scoped to one
+      application. They can only call `/v1/portal/*`, so you can hand them to
+      your customers to manage their own endpoints.
+
+    ## Conventions
+    * JSON bodies use camelCase.
+    * Timestamps are RFC 3339 in UTC.
+    * IDs are prefixed (`app_`, `ep_`, `msg_`, `dlv_`, `att_`).
+    * Lists return `{ "data": [...], "nextCursor": "..." | null }`. Pass
+      `cursor` to get the next page and `limit` (1-100, default 25) to size it.
+    * Errors return `{ "error": { "code": "...", "message": "...", "requestId": "..." } }`.
+servers:
+  - url: http://localhost:8080
+    description: Local
+security:
+  - bearer: []
+tags:
+  - name: Account
+  - name: Applications
+  - name: Event types
+  - name: Endpoints
+  - name: Messages
+  - name: Deliveries
+  - name: Portal
+  - name: Health
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      security: []
+      summary: Liveness probe
+      responses:
+        "200": { description: OK }
+  /readyz:
+    get:
+      tags: [Health]
+      security: []
+      summary: Readiness probe (checks the database)
+      responses:
+        "200": { description: Ready }
+        "503": { description: Not ready }
+
+  /v1/me:
+    get:
+      tags: [Account]
+      summary: Current organization and key
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Me" }
+  /v1/stats:
+    get:
+      tags: [Account]
+      summary: Delivery statistics for the organization
+      parameters:
+        - { name: window, in: query, schema: { type: string, enum: [1h, 24h, 7d, 30d], default: 24h } }
+        - { name: appId, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stats" }
+
+  /v1/apps:
+    get:
+      tags: [Applications]
+      summary: List applications
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/App" } }
+                  nextCursor: { type: [string, "null"] }
+    post:
+      tags: [Applications]
+      summary: Create an application (one per customer of yours)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AppInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/App" }
+        "409": { $ref: "#/components/responses/Error" }
+  /v1/apps/{appId}:
+    parameters: [{ $ref: "#/components/parameters/AppId" }]
+    get:
+      tags: [Applications]
+      summary: Get an application (accepts the app ID or your own uid)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/App" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Applications]
+      summary: Update an application
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AppInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/App" }
+    delete:
+      tags: [Applications]
+      summary: Delete an application and everything under it
+      responses:
+        "204": { description: Deleted }
+  /v1/apps/{appId}/portal-tokens:
+    parameters: [{ $ref: "#/components/parameters/AppId" }]
+    post:
+      tags: [Applications]
+      summary: Mint a portal token your customer can use to manage their endpoints
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttlMinutes: { type: integer, minimum: 5, maximum: 1440, default: 60 }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, url, expiresAt]
+                properties:
+                  token: { type: string, example: wp_pt_... }
+                  url: { type: string, description: Link to the hosted portal with the token in the URL fragment }
+                  expiresAt: { type: string, format: date-time }
+
+  /v1/event-types:
+    get:
+      tags: [Event types]
+      summary: List event types
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/EventType" } }
+                  nextCursor: { type: [string, "null"] }
+    post:
+      tags: [Event types]
+      summary: Create or update an event type
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventTypeInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventType" }
+  /v1/event-types/{name}:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string }, example: invoice.paid }
+    delete:
+      tags: [Event types]
+      summary: Archive an event type
+      responses:
+        "204": { description: Archived }
+
+  /v1/apps/{appId}/endpoints:
+    parameters: [{ $ref: "#/components/parameters/AppId" }]
+    get:
+      tags: [Endpoints]
+      summary: List endpoints
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Endpoint" } }
+                  nextCursor: { type: [string, "null"] }
+    post:
+      tags: [Endpoints]
+      summary: Create an endpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EndpointInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+        "422": { $ref: "#/components/responses/Error" }
+  /v1/apps/{appId}/endpoints/{endpointId}:
+    parameters:
+      - $ref: "#/components/parameters/AppId"
+      - $ref: "#/components/parameters/EndpointId"
+    get:
+      tags: [Endpoints]
+      summary: Get an endpoint
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+    patch:
+      tags: [Endpoints]
+      summary: Update an endpoint (set disabled=false to re-enable)
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EndpointInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+    delete:
+      tags: [Endpoints]
+      summary: Delete an endpoint (pending deliveries are canceled)
+      responses:
+        "204": { description: Deleted }
+  /v1/apps/{appId}/endpoints/{endpointId}/secret:
+    parameters:
+      - $ref: "#/components/parameters/AppId"
+      - $ref: "#/components/parameters/EndpointId"
+    get:
+      tags: [Endpoints]
+      summary: Reveal the signing secret
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+  /v1/apps/{appId}/endpoints/{endpointId}/secret/rotate:
+    parameters:
+      - $ref: "#/components/parameters/AppId"
+      - $ref: "#/components/parameters/EndpointId"
+    post:
+      tags: [Endpoints]
+      summary: Rotate the signing secret. The old secret keeps signing for 24 hours.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+  /v1/apps/{appId}/endpoints/{endpointId}/test:
+    parameters:
+      - $ref: "#/components/parameters/AppId"
+      - $ref: "#/components/parameters/EndpointId"
+    post:
+      tags: [Endpoints]
+      summary: Send a test event to this endpoint only
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                eventType: { type: string, default: wirepost.test }
+      responses:
+        "202":
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Message" }
+  /v1/apps/{appId}/endpoints/{endpointId}/recover:
+    parameters:
+      - $ref: "#/components/parameters/AppId"
+      - $ref: "#/components/parameters/EndpointId"
+    post:
+      tags: [Endpoints]
+      summary: Re-queue every failed delivery to this endpoint since a point in time
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [since]
+              properties:
+                since: { type: string, format: date-time }
+      responses:
+        "202":
+          description: Queued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  requeued: { type: integer }
+  /v1/apps/{appId}/endpoints/{endpointId}/stats:
+    parameters:
+      - $ref: "#/components/parameters/AppId"
+      - $ref: "#/components/parameters/EndpointId"
+    get:
+      tags: [Endpoints]
+      summary: Delivery statistics for one endpoint
+      parameters:
+        - { name: window, in: query, schema: { type: string, enum: [1h, 24h, 7d, 30d], default: 24h } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stats" }
+
+  /v1/apps/{appId}/messages:
+    parameters: [{ $ref: "#/components/parameters/AppId" }]
+    get:
+      tags: [Messages]
+      summary: List messages, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - { name: eventType, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Message" } }
+                  nextCursor: { type: [string, "null"] }
+    post:
+      tags: [Messages]
+      summary: Publish an event. Wirepost fans it out to every subscribed endpoint.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          schema: { type: string, maxLength: 255 }
+          description: Same key within an app returns the original message instead of sending twice.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MessageInput" }
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Message" }
+        "200":
+          description: Duplicate (idempotency key or eventId seen before)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Message" }
+  /v1/apps/{appId}/messages/{messageId}:
+    parameters:
+      - $ref: "#/components/parameters/AppId"
+      - { name: messageId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Messages]
+      summary: Get a message with its deliveries
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Message"
+                  - type: object
+                    properties:
+                      deliveries: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
+
+  /v1/apps/{appId}/deliveries:
+    parameters: [{ $ref: "#/components/parameters/AppId" }]
+    get:
+      tags: [Deliveries]
+      summary: List deliveries, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/DeliveryStatus" } }
+        - { name: endpointId, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
+                  nextCursor: { type: [string, "null"] }
+  /v1/deliveries/{deliveryId}:
+    parameters: [{ $ref: "#/components/parameters/DeliveryId" }]
+    get:
+      tags: [Deliveries]
+      summary: Get a delivery with every attempt
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeliveryDetail" }
+  /v1/deliveries/{deliveryId}/retry:
+    parameters: [{ $ref: "#/components/parameters/DeliveryId" }]
+    post:
+      tags: [Deliveries]
+      summary: Retry a delivery now
+      responses:
+        "202":
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delivery" }
+
+  /v1/portal/app:
+    get:
+      tags: [Portal]
+      summary: The application this portal token belongs to
+      security: [{ portal: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/App" }
+  /v1/portal/event-types:
+    get:
+      tags: [Portal]
+      summary: Event types the customer can subscribe to
+      security: [{ portal: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/EventType" } }
+  /v1/portal/endpoints:
+    get:
+      tags: [Portal]
+      summary: List the customer's endpoints
+      security: [{ portal: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Endpoint" } }
+                  nextCursor: { type: [string, "null"] }
+    post:
+      tags: [Portal]
+      summary: Create an endpoint
+      security: [{ portal: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EndpointInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+  /v1/portal/endpoints/{endpointId}:
+    parameters: [{ $ref: "#/components/parameters/EndpointId" }]
+    get:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Get an endpoint
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+    patch:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Update an endpoint
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EndpointInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Endpoint" }
+    delete:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Delete an endpoint
+      responses:
+        "204": { description: Deleted }
+  /v1/portal/endpoints/{endpointId}/secret:
+    parameters: [{ $ref: "#/components/parameters/EndpointId" }]
+    get:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Reveal the signing secret
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+  /v1/portal/endpoints/{endpointId}/secret/rotate:
+    parameters: [{ $ref: "#/components/parameters/EndpointId" }]
+    post:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Rotate the signing secret
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Secret" }
+  /v1/portal/endpoints/{endpointId}/test:
+    parameters: [{ $ref: "#/components/parameters/EndpointId" }]
+    post:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Send a test event
+      responses:
+        "202":
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Message" }
+  /v1/portal/deliveries:
+    get:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: List deliveries for this application
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/DeliveryStatus" } }
+        - { name: endpointId, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
+                  nextCursor: { type: [string, "null"] }
+  /v1/portal/deliveries/{deliveryId}:
+    parameters: [{ $ref: "#/components/parameters/DeliveryId" }]
+    get:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Get a delivery with every attempt
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeliveryDetail" }
+  /v1/portal/deliveries/{deliveryId}/retry:
+    parameters: [{ $ref: "#/components/parameters/DeliveryId" }]
+    post:
+      tags: [Portal]
+      security: [{ portal: [] }]
+      summary: Retry a delivery now
+      responses:
+        "202":
+          description: Queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delivery" }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: Secret key, wp_sk_...
+    portal:
+      type: http
+      scheme: bearer
+      description: Portal token, wp_pt_...
+  parameters:
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+    AppId: { name: appId, in: path, required: true, schema: { type: string }, example: app_01JD8K... }
+    EndpointId: { name: endpointId, in: path, required: true, schema: { type: string } }
+    DeliveryId: { name: deliveryId, in: path, required: true, schema: { type: string } }
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: not_found }
+            message: { type: string }
+            requestId: { type: string }
+            fields: { type: object, additionalProperties: { type: string } }
+    Me:
+      type: object
+      properties:
+        org:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            plan: { type: string, enum: [free, starter, growth, enterprise] }
+            region: { type: string, example: asia-southeast2 }
+            createdAt: { type: string, format: date-time }
+        key:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            prefix: { type: string, example: wp_sk_live_ab12 }
+        usage:
+          type: object
+          properties:
+            messagesThisMonth: { type: integer }
+            messageQuota: { type: integer }
+    Stats:
+      type: object
+      properties:
+        window: { type: string }
+        totals:
+          type: object
+          properties:
+            messages: { type: integer }
+            deliveries: { type: integer }
+            succeeded: { type: integer }
+            failed: { type: integer }
+            pending: { type: integer }
+        successRate: { type: number, description: 0..1, succeeded / (succeeded + failed) }
+        latencyMs:
+          type: object
+          properties:
+            p50: { type: number }
+            p95: { type: number }
+            p99: { type: number }
+        series:
+          type: array
+          items:
+            type: object
+            properties:
+              bucket: { type: string, format: date-time }
+              succeeded: { type: integer }
+              failed: { type: integer }
+              attempts: { type: integer }
+        topFailingEndpoints:
+          type: array
+          items:
+            type: object
+            properties:
+              endpointId: { type: string }
+              appId: { type: string }
+              url: { type: string }
+              failed: { type: integer }
+    AppInput:
+      type: object
+      properties:
+        name: { type: string, maxLength: 120 }
+        uid: { type: string, description: Your own ID for this customer, unique per organization }
+        metadata: { type: object, additionalProperties: { type: string } }
+    App:
+      type: object
+      properties:
+        id: { type: string }
+        uid: { type: [string, "null"] }
+        name: { type: string }
+        metadata: { type: object, additionalProperties: { type: string } }
+        endpointCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    EventTypeInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: "^[a-z0-9_]+(\\.[a-z0-9_]+)*$", example: invoice.paid }
+        description: { type: string }
+        schemaExample: { type: object, description: Example payload shown in the portal }
+    EventType:
+      type: object
+      properties:
+        name: { type: string }
+        description: { type: string }
+        schemaExample: { type: [object, "null"] }
+        archived: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    EndpointInput:
+      type: object
+      properties:
+        url: { type: string, format: uri, description: Must be https in production }
+        description: { type: string }
+        eventTypes: { type: array, items: { type: string }, description: Empty means every event type }
+        rateLimitPerSec: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+        headers: { type: object, additionalProperties: { type: string }, description: Extra headers sent with every request }
+        disabled: { type: boolean }
+    Endpoint:
+      type: object
+      properties:
+        id: { type: string }
+        appId: { type: string }
+        url: { type: string }
+        description: { type: string }
+        eventTypes: { type: array, items: { type: string } }
+        rateLimitPerSec: { type: [integer, "null"] }
+        headers: { type: object, additionalProperties: { type: string } }
+        disabled: { type: boolean }
+        disabledReason: { type: [string, "null"], example: Failing for 5 days }
+        failingSince: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    Secret:
+      type: object
+      properties:
+        secret: { type: string, example: whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw }
+        previousSecretExpiresAt: { type: [string, "null"], format: date-time }
+    MessageInput:
+      type: object
+      required: [eventType, payload]
+      properties:
+        eventType: { type: string, example: invoice.paid }
+        eventId: { type: string, description: Your own ID for this event; also used for deduplication }
+        payload: { type: object }
+    Message:
+      type: object
+      properties:
+        id: { type: string }
+        appId: { type: string }
+        eventType: { type: string }
+        eventId: { type: [string, "null"] }
+        payload: { type: object }
+        deliveryCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+    DeliveryStatus:
+      type: string
+      enum: [pending, sending, succeeded, failed, canceled]
+    Delivery:
+      type: object
+      properties:
+        id: { type: string }
+        appId: { type: string }
+        messageId: { type: string }
+        endpointId: { type: string }
+        endpointUrl: { type: string }
+        eventType: { type: string }
+        status: { $ref: "#/components/schemas/DeliveryStatus" }
+        attempts: { type: integer }
+        nextAttemptAt: { type: [string, "null"], format: date-time }
+        lastStatusCode: { type: [integer, "null"] }
+        lastError: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    Attempt:
+      type: object
+      properties:
+        id: { type: string }
+        attemptNumber: { type: integer }
+        statusCode: { type: [integer, "null"] }
+        durationMs: { type: integer }
+        responseBody: { type: string, description: First 4 KiB of the response }
+        responseHeaders: { type: object, additionalProperties: { type: string } }
+        error: { type: [string, "null"] }
+        trigger: { type: string, enum: [scheduled, manual, recover] }
+        createdAt: { type: string, format: date-time }
+    DeliveryDetail:
+      allOf:
+        - $ref: "#/components/schemas/Delivery"
+        - type: object
+          properties:
+            payload: { type: object }
+            requestHeaders: { type: object, additionalProperties: { type: string } }
+            attemptLog: { type: array, items: { $ref: "#/components/schemas/Attempt" } }
